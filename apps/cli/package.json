@@ -1,0 +1,31 @@
+{
+  "name": "@openbot/cli",
+  "version": "0.80.0",
+  "private": true,
+  "type": "module",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "bin": {
+    "openbot": "./src/bin.ts"
+  },
+  "scripts": {
+    "start": "bun ./src/bin.ts",
+    "tui": "bun ./src/bin.ts tui",
+    "build": "bun build ./src/bin.ts --outdir ./dist --target bun",
+    "typecheck": "bun ../../scripts/type-checker.ts --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@openbot/contracts": "workspace:*",
+    "@openbot/i18n": "workspace:*",
+    "@openbot/logging": "workspace:*",
+    "@openbot/team-client": "workspace:*",
+    "@openbot/user-errors": "workspace:*",
+    "effect": "catalog:",
+    "ws": "8.22.0",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/ws": "8.18.2",
+    "typescript": "catalog:"
+  }
+}

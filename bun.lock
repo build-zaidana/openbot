@@ -155,6 +155,28 @@
         "vite": "catalog:",
       },
     },
+    "apps/cli": {
+      "name": "@openbot/cli",
+      "version": "0.80.0",
+      "bin": {
+        "openbot": "./src/bin.ts",
+      },
+      "dependencies": {
+        "@openbot/contracts": "workspace:*",
+        "@openbot/i18n": "workspace:*",
+        "@openbot/logging": "workspace:*",
+        "@openbot/team-client": "workspace:*",
+        "@openbot/user-errors": "workspace:*",
+        "effect": "catalog:",
+        "ws": "8.22.0",
+        "zod": "catalog:",
+      },
+      "devDependencies": {
+        "@types/node": "catalog:",
+        "@types/ws": "8.18.2",
+        "typescript": "catalog:",
+      },
+    },
     "apps/mobile": {
       "name": "@openbot/mobile",
       "version": "1.4.14",
@@ -1238,6 +1260,8 @@
     "@openbot/brand": ["@openbot/brand@workspace:packages/brand"],
 
     "@openbot/browser-extension": ["@openbot/browser-extension@workspace:apps/browser-extension"],
+
+    "@openbot/cli": ["@openbot/cli@workspace:apps/cli"],
 
     "@openbot/contracts": ["@openbot/contracts@workspace:packages/contracts"],
 

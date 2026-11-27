@@ -84,6 +84,10 @@ const config: KnipConfig = {
     "apps/browser-extension": {
       entry: ["src/x-content.ts"],
     },
+    "apps/cli": {
+      entry: ["src/bin.ts", "src/index.ts"],
+      project: ["src/**/*.ts"],
+    },
     "apps/site-router": {
       project: ["src/**/*.ts"],
     },
