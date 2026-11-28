@@ -1,20 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { basename, extname, resolve } from "node:path";
 import { isAgentProviderRef, isKnownAgentProvider } from "@openbot/contracts/agent-providers";
+import { ATTACHMENT_LIMITS } from "@openbot/contracts/input-limits";
 import {
   type AgentApproval,
+  type AgentMemory,
   type AgentPromptQuestion,
+  type AgentReasoningEffort,
   type AgentRuntimeSnapshot,
   type AgentStatus,
   type AgentTask,
+  type AttachmentSummary,
   CHANNEL_CHATS_CAPABILITY,
   type ChannelDraft,
   type ChannelMessage,
   type ChannelSummary,
   type ChannelTask,
+  type ClientAgentModelOption,
   type ClientAgentSummary,
   type ConversationMessage,
   type ConversationSnapshot,
   type InstalledSkill,
+  isAgentMemory,
   isAgentStatus,
   isClientAgentModelOption,
   isClientAgentSummary,
@@ -23,16 +31,43 @@ import {
   isQueuedMessageReceipt,
   isQueueSnapshot,
   type QueueSnapshot,
+  type Routine,
+  type RoutineRun,
   type TeamPresenceSnapshot,
+  type UpdateAgentInput,
 } from "@openbot/contracts/ipc";
 import { guardedListDecoder } from "@openbot/contracts/ipc-decoding";
-import { isDynamicRecord } from "@openbot/contracts/runtime-values";
+import { isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
 import { TEAM_API_ROUTES } from "@openbot/contracts/team-api-routes";
 import { AGENT_CREATE_OPERATION_CAPABILITY } from "@openbot/contracts/team-protocol/agent-create-operation-v1";
+import {
+  AGENT_FAST_MODE_CAPABILITY,
+  AGENT_FAST_MODE_ROUTES,
+} from "@openbot/contracts/team-protocol/agent-fast-mode-v1";
+import { AGENT_MEMORIES_CAPABILITY } from "@openbot/contracts/team-protocol/agent-memories-v1";
+import {
+  AGENT_PENDING_RUNTIME_CAPABILITY,
+  AGENT_PENDING_RUNTIME_ROUTES,
+  pendingRuntimeUpdateBody,
+} from "@openbot/contracts/team-protocol/agent-pending-runtime-v1";
 import { AGENT_TASKS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-tasks-v1";
+import { AGENT_THREAD_FILES_CAPABILITY } from "@openbot/contracts/team-protocol/agent-thread-files-v1";
 import { AGENT_THREAD_READS_CAPABILITY } from "@openbot/contracts/team-protocol/agent-thread-reads-v1";
+import {
+  CONTEXT_COMPACT_CAPABILITY,
+  CONTEXT_COMPACT_ROUTES,
+} from "@openbot/contracts/team-protocol/context-compact-v1";
 import { TEAM_AGENT_CREATE_MODEL_CAPABILITY } from "@openbot/contracts/team-protocol/current";
+import { ROUTINE_PAUSE_REASONS_CAPABILITY } from "@openbot/contracts/team-protocol/routine-pause-reasons-v1";
+import { ROUTINE_RUN_PLACE_CAPABILITY } from "@openbot/contracts/team-protocol/routine-run-place-v1";
+import { ROUTINES_ONCE_CAPABILITY } from "@openbot/contracts/team-protocol/routines-once-v1";
+import {
+  decodeThreadMessageSearchResponse,
+  THREAD_MESSAGE_SEARCH_CAPABILITY,
+  THREAD_MESSAGE_SEARCH_ROUTES,
+} from "@openbot/contracts/team-protocol/thread-message-search-v1";
 import { runTeamEffect } from "@openbot/team-client";
+import { bytesToBase64 } from "@openbot/team-client/base64";
 import {
   agentTaskControl,
   cancelQueuedMessage,
@@ -43,18 +78,58 @@ import {
   listAgentTasks,
   listInstalledSkills,
   markAgentThreadRead,
+  readAgentMemories,
   readAgentTask,
   renameAgentThread,
   respondToApproval,
   sendAgentTaskMessage,
   startAgentTask,
   steerQueuedMessage,
+  teamAgentRoutinesApi,
   teamChannelsApi,
+  uploadAttachmentDraft,
 } from "@openbot/team-client/team-api-requests";
+import { Effect } from "effect";
 import type { CliRealtimeEvent, ConnectedTeamSession } from "./team-http-client";
 
 const decodeClientAgents = guardedListDecoder(isClientAgentSummary, "agents");
 const decodeModelOptions = guardedListDecoder(isClientAgentModelOption, "models");
+
+const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".json": "application/json",
+  ".csv": "text/csv",
+  ".html": "text/html",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".ts": "text/plain",
+  ".tsx": "text/plain",
+  ".py": "text/x-python",
+  ".rs": "text/plain",
+  ".go": "text/plain",
+  ".sh": "text/x-shellscript",
+  ".yaml": "application/yaml",
+  ".yml": "application/yaml",
+  ".xml": "application/xml",
+  ".pdf": "application/pdf",
+  ".zip": "application/zip",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+};
+
+function inferMimeType(filePath: string): string {
+  const ext = extname(filePath).toLowerCase();
+  return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
+}
 
 const VISIBLE_ASSISTANT_ITEMS: ReadonlySet<string | undefined> = new Set([
   undefined,
@@ -90,6 +165,21 @@ export interface TurnProgressState {
   activity: string | null;
 }
 
+export interface MessageSearchHit {
+  agentId: string;
+  taskId: string | null;
+  messageId: string;
+  author: string;
+  text: string;
+  createdAt: string;
+}
+
+export interface MessageSearchResponse {
+  results: MessageSearchHit[];
+  total: number;
+  nextCursor: string | null;
+}
+
 export interface OpenConversationView {
   kind: "agent";
   agentId: string;
@@ -115,7 +205,8 @@ export interface OpenChannelView {
 }
 
 export interface CliWorkspaceState {
-  connectionState: "connecting" | "online" | "offline";
+  connectionState: "connecting" | "online" | "reconnecting" | "offline";
+  reconnectAttempt: number;
   serverName: string;
   agents: ClientAgentSummary[];
   unreadByAgent: Record<string, number>;
@@ -127,6 +218,7 @@ export interface CliWorkspaceState {
   prompts: PendingPromptItem[];
   presence: TeamPresenceSnapshot | null;
   activeView: OpenConversationView | OpenChannelView | null;
+  stagedFiles: string[];
   statusBanner: string | null;
 }
 
@@ -158,16 +250,27 @@ export class CliWorkspaceSession {
   readonly state: CliWorkspaceState;
   readonly #listeners = new Set<() => void>();
   readonly #channelsApi: ReturnType<typeof teamChannelsApi> | null;
+  readonly #routinesApi: ReturnType<typeof teamAgentRoutinesApi>;
+  readonly #reconnectBaseMs: number;
   #stream: ReturnType<ConnectedTeamSession["openEventStream"]> | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  #everConnected = false;
   #disposed = false;
   #viewGeneration = 0;
 
-  constructor(session: ConnectedTeamSession) {
+  constructor(session: ConnectedTeamSession, options: { reconnectBaseMs?: number | undefined } = {}) {
     this.session = session;
+    this.#reconnectBaseMs = options.reconnectBaseMs ?? 600;
     this.#channelsApi = session.hasCapability(CHANNEL_CHATS_CAPABILITY) ? teamChannelsApi(session.teamRequest) : null;
+    this.#routinesApi = teamAgentRoutinesApi(
+      session.teamRequest,
+      () => session.hasCapability(ROUTINE_RUN_PLACE_CAPABILITY),
+      () => session.hasCapability(ROUTINES_ONCE_CAPABILITY),
+      () => session.hasCapability(ROUTINE_PAUSE_REASONS_CAPABILITY),
+    );
     this.state = {
       connectionState: "connecting",
+      reconnectAttempt: 0,
       serverName: session.identity.serverName,
       agents: [],
       unreadByAgent: {},
@@ -179,6 +282,7 @@ export class CliWorkspaceSession {
       prompts: [],
       presence: null,
       activeView: null,
+      stagedFiles: [],
       statusBanner: null,
     };
   }
@@ -199,14 +303,40 @@ export class CliWorkspaceSession {
     this.#notify();
   }
 
+  stageFile(filePath: string): string {
+    const resolved = resolve(filePath.trim());
+    if (!this.state.stagedFiles.includes(resolved)) {
+      this.state.stagedFiles = [...this.state.stagedFiles, resolved];
+      this.#notify();
+    }
+    return resolved;
+  }
+
+  clearStagedFiles(): void {
+    if (this.state.stagedFiles.length === 0) return;
+    this.state.stagedFiles = [];
+    this.#notify();
+  }
+
   startLiveEvents(): void {
     if (this.#disposed || this.#stream) return;
-    this.state.connectionState = "connecting";
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+    this.state.connectionState = this.#everConnected ? "reconnecting" : "connecting";
     this.#notify();
+
     this.#stream = this.session.openEventStream({
       onOpen: () => {
+        const wasReconnect = this.#everConnected && this.state.reconnectAttempt > 0;
+        this.#everConnected = true;
         this.state.connectionState = "online";
+        this.state.reconnectAttempt = 0;
         this.#notify();
+        if (wasReconnect) {
+          void this.#resyncAfterReconnect();
+        }
       },
       onEvent: (event) => {
         this.#handleRealtimeEvent(event);
@@ -214,21 +344,35 @@ export class CliWorkspaceSession {
       onClose: () => {
         this.#stream = null;
         if (this.#disposed) return;
-        this.state.connectionState = "offline";
+        this.state.reconnectAttempt += 1;
+        this.state.connectionState = "reconnecting";
         this.#notify();
+        const expDelay = Math.min(15_000, this.#reconnectBaseMs * 2 ** Math.min(5, this.state.reconnectAttempt - 1));
+        const jitter = Math.floor(Math.random() * Math.max(50, Math.floor(expDelay * 0.2)));
         this.#reconnectTimer = setTimeout(() => {
           this.#reconnectTimer = null;
           if (!this.#disposed) {
             this.startLiveEvents();
-            void this.refreshWorkspace().catch(() => undefined);
           }
-        }, 2_000);
+        }, expDelay + jitter);
       },
       onError: (error) => {
-        this.state.statusBanner = error.message;
-        this.#notify();
+        if (!this.#disposed && this.state.connectionState === "online") {
+          this.state.statusBanner = error.message;
+          this.#notify();
+        }
       },
     });
+  }
+
+  async #resyncAfterReconnect(): Promise<void> {
+    await this.refreshWorkspace().catch(() => undefined);
+    const view = this.state.activeView;
+    if (view?.kind === "agent") {
+      await this.openAgentConversation(view.agentId, view.taskId).catch(() => undefined);
+    } else if (view?.kind === "channel") {
+      await this.openChannel(view.channelId).catch(() => undefined);
+    }
   }
 
   dispose(): void {
@@ -238,6 +382,30 @@ export class CliWorkspaceSession {
     this.#stream?.close();
     this.#stream = null;
     this.#listeners.clear();
+  }
+
+  async uploadLocalFiles(filePaths: readonly string[]): Promise<AttachmentSummary[]> {
+    const uploaded: AttachmentSummary[] = [];
+    for (const rawPath of filePaths) {
+      const resolvedPath = resolve(rawPath.trim());
+      const info = await stat(resolvedPath);
+      if (!info.isFile()) {
+        throw new Error(`Attachment path "${rawPath}" is not a regular file.`);
+      }
+      if (info.size > ATTACHMENT_LIMITS.fileBytes) {
+        throw new Error(`Attachment "${basename(resolvedPath)}" exceeds the size limit.`);
+      }
+      const bytes = await readFile(resolvedPath);
+      const summary = await runTeamEffect(
+        uploadAttachmentDraft(this.session.teamRequest, {
+          name: basename(resolvedPath),
+          mimeType: inferMimeType(resolvedPath),
+          base64: bytesToBase64(bytes),
+        }),
+      );
+      uploaded.push(summary);
+    }
+    return uploaded;
   }
 
   async refreshWorkspace(): Promise<void> {
@@ -364,10 +532,25 @@ export class CliWorkspaceSession {
   async sendAgentMessage(
     agentId: string,
     text: string,
-    options: { taskId?: string | null | undefined; startNewThread?: boolean | undefined } = {},
-  ): Promise<{ taskId: string | null }> {
+    options: {
+      taskId?: string | null | undefined;
+      startNewThread?: boolean | undefined;
+      filePaths?: readonly string[] | undefined;
+    } = {},
+  ): Promise<{ taskId: string | null; attachments: AttachmentSummary[] }> {
     const trimmed = text.trim();
-    if (!trimmed) throw new Error("Message text cannot be empty.");
+    const filesToUpload = options.filePaths ?? [];
+    if (!trimmed && filesToUpload.length === 0) {
+      throw new Error("Message text or attachment is required.");
+    }
+    if ((options.startNewThread || options.taskId) && filesToUpload.length > 0) {
+      if (!this.session.hasCapability(AGENT_THREAD_FILES_CAPABILITY)) {
+        throw new Error("This server does not support file attachments in side threads.");
+      }
+    }
+
+    const uploaded = filesToUpload.length > 0 ? await this.uploadLocalFiles(filesToUpload) : [];
+    const attachmentDraftIds = uploaded.map((item) => item.id);
     const clientMessageId = randomUUID();
 
     if (
@@ -382,6 +565,7 @@ export class CliWorkspaceSession {
         author: "user",
         source: "user",
         text: trimmed,
+        ...(uploaded.length > 0 ? { attachments: uploaded } : {}),
         createdAt: new Date().toISOString(),
         status: "completed",
       });
@@ -394,13 +578,14 @@ export class CliWorkspaceSession {
           startAgentTask(this.session.teamRequest, {
             agentId,
             text: trimmed,
+            ...(attachmentDraftIds.length > 0 ? { attachmentDraftIds } : {}),
             clientMessageId,
           }),
         );
         const existing = this.state.threadsByAgent[agentId] ?? [];
         this.state.threadsByAgent[agentId] = [createdTask, ...existing.filter((item) => item.id !== createdTask.id)];
         this.#notify();
-        return { taskId: createdTask.id };
+        return { taskId: createdTask.id, attachments: uploaded };
       }
 
       if (options.taskId) {
@@ -409,6 +594,7 @@ export class CliWorkspaceSession {
             agentId,
             taskId: options.taskId,
             text: trimmed,
+            ...(attachmentDraftIds.length > 0 ? { attachmentDraftIds } : {}),
             clientMessageId,
           }),
         );
@@ -416,7 +602,7 @@ export class CliWorkspaceSession {
           const snapshot = await this.readConversationSnapshot(agentId, options.taskId);
           this.#applyConversationSnapshot(agentId, options.taskId, snapshot);
         }
-        return { taskId: options.taskId };
+        return { taskId: options.taskId, attachments: uploaded };
       }
 
       await this.session.teamRequest(
@@ -428,7 +614,7 @@ export class CliWorkspaceSession {
         },
         {
           text: trimmed,
-          attachmentDraftIds: [],
+          attachmentDraftIds,
           replyToMessageId: null,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           clientMessageId,
@@ -442,7 +628,7 @@ export class CliWorkspaceSession {
         const snapshot = await this.readConversationSnapshot(agentId, null);
         this.#applyConversationSnapshot(agentId, null, snapshot);
       }
-      return { taskId: null };
+      return { taskId: null, attachments: uploaded };
     } finally {
       if (this.state.activeView?.kind === "agent" && this.state.activeView.agentId === agentId) {
         this.state.activeView.sending = false;
@@ -451,10 +637,11 @@ export class CliWorkspaceSession {
     }
   }
 
-  async sendChannelMessage(channelId: string, text: string): Promise<void> {
+  async sendChannelMessage(channelId: string, text: string, filePaths: readonly string[] = []): Promise<void> {
     if (!this.#channelsApi) throw new Error("This server does not support channels.");
     const trimmed = text.trim();
-    if (!trimmed) throw new Error("Channel message cannot be empty.");
+    if (!trimmed && filePaths.length === 0) throw new Error("Channel message cannot be empty.");
+    const uploaded = filePaths.length > 0 ? await this.uploadLocalFiles(filePaths) : [];
     const channel = this.state.channels.find((entry) => entry.id === channelId);
     const mentionName = /^@(\S+)/u.exec(trimmed)?.[1]?.toLowerCase();
     const mentionedAgent = mentionName
@@ -470,7 +657,7 @@ export class CliWorkspaceSession {
       text: trimmed,
       recipientAgentId: mentionedAgent?.id ?? null,
       replyToMessageId: null,
-      attachmentDraftIds: [],
+      attachmentDraftIds: uploaded.map((item) => item.id),
     });
     if (this.state.activeView?.kind === "channel" && this.state.activeView.channelId === channelId) {
       await this.openChannel(channelId);
@@ -490,6 +677,197 @@ export class CliWorkspaceSession {
     return created.id;
   }
 
+  async listModelCatalog(): Promise<{ models: ClientAgentModelOption[]; status: AgentStatus | null }> {
+    const [models, status] = await Promise.all([
+      this.session.teamRequest("GET", TEAM_API_ROUTES.agents.models, decodeModelOptions),
+      this.session
+        .teamRequest("GET", TEAM_API_ROUTES.agents.status, (value): AgentStatus | null =>
+          isAgentStatus(value) ? value : null,
+        )
+        .catch(() => null),
+    ]);
+    return { models, status };
+  }
+
+  async updateAgentModel(input: {
+    agentId: string;
+    provider?: string | undefined;
+    model?: string | undefined;
+    reasoningEffort?: AgentReasoningEffort | undefined;
+    fastMode?: boolean | undefined;
+  }): Promise<void> {
+    const current = this.state.agents.find((entry) => entry.id === input.agentId);
+    if (!current) throw new Error("Agent was not found.");
+
+    const nextProvider = input.provider ?? current.provider;
+    if (!isAgentProviderRef(nextProvider) || !isKnownAgentProvider(nextProvider)) {
+      throw new Error(`Invalid provider "${nextProvider}".`);
+    }
+    const nextModel = input.model ?? current.model;
+    const nextEffort = input.reasoningEffort ?? current.reasoningEffort;
+
+    const updatePayload: UpdateAgentInput = {
+      agentId: input.agentId,
+      provider: nextProvider,
+      model: nextModel,
+      reasoningEffort: nextEffort,
+    };
+
+    const pendingBody = this.session.hasCapability(AGENT_PENDING_RUNTIME_CAPABILITY)
+      ? pendingRuntimeUpdateBody(updatePayload)
+      : null;
+
+    if (pendingBody) {
+      await this.session.teamRequest("POST", AGENT_PENDING_RUNTIME_ROUTES.update, () => null, pendingBody);
+    } else {
+      await this.session.teamRequest("PATCH", TEAM_API_ROUTES.agent.one(input.agentId), () => null, {
+        provider: nextProvider,
+        model: nextModel,
+        reasoningEffort: nextEffort,
+      });
+    }
+
+    if (input.fastMode !== undefined) {
+      if (!this.session.hasCapability(AGENT_FAST_MODE_CAPABILITY)) {
+        throw new Error("This server does not support fast mode updates.");
+      }
+      await this.session.teamRequest("POST", AGENT_FAST_MODE_ROUTES.update, () => null, {
+        agentId: input.agentId,
+        fastMode: input.fastMode,
+      });
+    }
+
+    await this.refreshWorkspace();
+  }
+
+  async compactContext(agentId: string, taskId: string | null = null): Promise<void> {
+    if (!this.session.hasCapability(CONTEXT_COMPACT_CAPABILITY)) {
+      throw new Error("This server does not support context compaction.");
+    }
+    if (taskId !== null) {
+      await this.session.teamRequest("POST", CONTEXT_COMPACT_ROUTES.compactTask, () => null, {
+        agentId,
+        taskId,
+      });
+    } else {
+      await this.session.teamRequest("POST", CONTEXT_COMPACT_ROUTES.compact, () => null, {
+        agentId,
+      });
+    }
+    if (
+      this.state.activeView?.kind === "agent" &&
+      this.state.activeView.agentId === agentId &&
+      this.state.activeView.taskId === taskId
+    ) {
+      await this.openAgentConversation(agentId, taskId);
+    }
+  }
+
+  async searchMessages(
+    query: string,
+    options: {
+      agentId?: string | null | undefined;
+      includeSideThreads?: boolean | undefined;
+      limit?: number | undefined;
+    } = {},
+  ): Promise<MessageSearchResponse> {
+    const trimmed = query.trim();
+    if (!trimmed) throw new Error("Search query cannot be empty.");
+    const limit = options.limit ?? 20;
+
+    if (options.includeSideThreads && this.session.hasCapability(THREAD_MESSAGE_SEARCH_CAPABILITY)) {
+      const page = await this.session.teamRequest(
+        "POST",
+        THREAD_MESSAGE_SEARCH_ROUTES.search,
+        decodeThreadMessageSearchResponse,
+        {
+          query: trimmed,
+          agentId: options.agentId ?? null,
+          cursor: null,
+          limit,
+        },
+      );
+      return {
+        results: page.results.map((hit) => ({
+          agentId: hit.agentId,
+          taskId: hit.taskId ?? null,
+          messageId: hit.message.id,
+          author: hit.message.author,
+          text: hit.message.text,
+          createdAt: hit.message.createdAt,
+        })),
+        total: page.total,
+        nextCursor: page.nextCursor,
+      };
+    }
+
+    const params = new URLSearchParams({ q: trimmed, limit: String(limit) });
+    if (options.agentId) params.set("botId", options.agentId);
+
+    return this.session.teamRequest("GET", `${TEAM_API_ROUTES.messages.search}?${params}`, (value) => {
+      if (!isDynamicRecord(value) || !Array.isArray(value.results) || !isNumber(value.total)) {
+        throw new Error("Invalid search response from server.");
+      }
+      const results: MessageSearchHit[] = [];
+      for (const item of value.results) {
+        if (!isDynamicRecord(item) || !isString(item.agentId) || !isDynamicRecord(item.message)) continue;
+        const msg = item.message;
+        if (!isString(msg.id) || !isString(msg.author) || !isString(msg.text) || !isString(msg.createdAt)) continue;
+        results.push({
+          agentId: item.agentId,
+          taskId: isString(item.taskId) ? item.taskId : null,
+          messageId: msg.id,
+          author: msg.author,
+          text: msg.text,
+          createdAt: msg.createdAt,
+        });
+      }
+      return {
+        results,
+        total: value.total,
+        nextCursor: isString(value.nextCursor) ? value.nextCursor : null,
+      };
+    });
+  }
+
+  async listRoutines(agentId: string): Promise<Routine[]> {
+    return this.#routinesApi.listRoutines(agentId);
+  }
+
+  async testRoutine(agentId: string, routineId: string): Promise<RoutineRun> {
+    return this.#routinesApi.testRoutine({ agentId, routineId });
+  }
+
+  async deleteRoutine(agentId: string, routineId: string): Promise<void> {
+    await this.#routinesApi.deleteRoutine({ agentId, routineId });
+  }
+
+  async listMemories(agentId: string): Promise<AgentMemory[]> {
+    return Effect.runPromise(
+      readAgentMemories(this.session.requestEffect, agentId, this.session.hasCapability(AGENT_MEMORIES_CAPABILITY)),
+    );
+  }
+
+  async createMemory(agentId: string, text: string): Promise<AgentMemory> {
+    return this.session.teamRequest(
+      "POST",
+      TEAM_API_ROUTES.agent.memories(agentId),
+      (value) => {
+        if (!isAgentMemory(value)) throw new Error("Invalid agent memory response.");
+        return value;
+      },
+      { text: text.trim() },
+    );
+  }
+
+  async deleteMemory(agentId: string, memoryId: string): Promise<void> {
+    await this.session.teamRequest("DELETE", TEAM_API_ROUTES.agent.memory(agentId, memoryId), () => null);
+  }
+
+  async clearMemories(agentId: string): Promise<void> {
+    await this.session.teamRequest("DELETE", TEAM_API_ROUTES.agent.memories(agentId), () => null);
+  }
+
   async createAgent(input: {
     name: string;
     description?: string | undefined;
@@ -500,14 +878,7 @@ export class CliWorkspaceSession {
     let chosenModel = input.model?.trim();
 
     if (this.session.hasCapability(TEAM_AGENT_CREATE_MODEL_CAPABILITY) && (!chosenProvider || !chosenModel)) {
-      const [models, status] = await Promise.all([
-        this.session.teamRequest("GET", TEAM_API_ROUTES.agents.models, decodeModelOptions).catch(() => []),
-        this.session
-          .teamRequest("GET", TEAM_API_ROUTES.agents.status, (value): AgentStatus | null =>
-            isAgentStatus(value) ? value : null,
-          )
-          .catch(() => null),
-      ]);
+      const { models, status } = await this.listModelCatalog().catch(() => ({ models: [], status: null }));
       const firstReady = models.find((option) =>
         status?.providers?.some((provider) => provider.id === option.provider && provider.state === "available"),
       );

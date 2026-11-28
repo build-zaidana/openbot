@@ -9,15 +9,18 @@ import { PassThrough } from "node:stream";
 import type {
   AgentApproval,
   AgentEvent,
+  AgentMemory,
   AgentModelOption,
   AgentPromptQuestion,
   AgentRuntimeSnapshot,
   AgentStatus,
   AgentSummary,
   AgentTask,
+  AttachmentDataInput,
   ConversationMessage,
   ConversationSnapshot,
   QueueSnapshot,
+  Routine,
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
 import { createOpenBotLogger } from "@openbot/logging";
@@ -80,7 +83,8 @@ plugin({
 const { TeamApiServer } = await import("../src/main/team-api-server");
 const { AGENT_ACCESS_FILE, AgentAccessStore } = await import("../src/main/agent-access-store");
 const { TeamStore } = await import("../src/main/team-store");
-const { runCli, stripAnsi } = await import("../apps/cli/src/index");
+const { CliConfigStore, CliWorkspaceSession, connectToTeamServer, renderMarkdownLines, runCli, stripAnsi } =
+  await import("../apps/cli/src/index");
 
 class TestInputStream extends PassThrough {
   isTTY = false;
@@ -221,6 +225,8 @@ const userData = join(workRoot, "user-data");
 const hostHome = join(workRoot, "host-home");
 const ownerCliHome = join(workRoot, "owner-cli-home");
 const memberCliHome = join(workRoot, "member-cli-home");
+const sampleUploadFile = join(workRoot, "deployment-notes.md");
+writeFileSync(sampleUploadFile, "# Deployment Notes\n- Canary green\n");
 
 const database = new OpenBotDatabase(userData);
 const sharedRoot = join(hostHome, "OpenBot", "Shared");
@@ -242,6 +248,11 @@ const conversationsByAgent = new Map<string, ConversationMessage[]>();
 const revisionsByAgent = new Map<string, number>();
 const threadsByAgent = new Map<string, AgentTask[]>();
 const threadMessages = new Map<string, ConversationMessage[]>();
+const memoriesByAgent = new Map<string, AgentMemory[]>();
+const routinesByAgent = new Map<string, Routine[]>();
+const uploadedAttachments: AttachmentDataInput[] = [];
+const compactedAgents: string[] = [];
+const testedRoutines: string[] = [];
 const pendingApprovals = new Map<string, AgentApproval>();
 const acceptedApprovals: Array<{ requestId: string | number; decision: "accept" | "decline" }> = [];
 const pendingQuestions = new Map<
@@ -294,6 +305,30 @@ const seededAgent = makeAgentSummary({
 });
 agentsById.set(seededAgent.id, seededAgent);
 
+routinesByAgent.set(seededAgent.id, [
+  {
+    id: "routine-daily-1",
+    agentId: seededAgent.id,
+    name: "Daily Canary Audit",
+    instruction: "Check canary metrics.",
+    active: true,
+    timezone: "UTC",
+    limitPolicy: "wait",
+    missedPolicy: "skip",
+    runIn: "chat",
+    trigger: {
+      id: "trigger-daily-1",
+      routineId: "routine-daily-1",
+      schedule: { kind: "daily", time: "08:00" },
+      nextRunAt: "2026-12-01T08:00:00.000Z",
+      createdAt: "2026-11-27T08:00:00.000Z",
+      updatedAt: "2026-11-27T08:00:00.000Z",
+    },
+    createdAt: "2026-11-27T08:00:00.000Z",
+    updatedAt: "2026-11-27T08:00:00.000Z",
+  },
+]);
+
 const E2E_MODELS: AgentModelOption[] = [
   {
     provider: "codex",
@@ -301,7 +336,17 @@ const E2E_MODELS: AgentModelOption[] = [
     name: "GPT 5.4",
     description: "Default verification model",
     defaultReasoningEffort: "medium",
+    supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+    fastServiceTier: "priority",
+  },
+  {
+    provider: "claude",
+    id: "claude-sonnet-4-5",
+    name: "Claude Sonnet 4.5",
+    description: "Secondary verification model",
+    defaultReasoningEffort: "medium",
     supportedReasoningEfforts: ["low", "medium", "high"],
+    fastServiceTier: "fast",
   },
 ];
 
@@ -312,7 +357,10 @@ const E2E_STATUS: AgentStatus = {
   capabilities: { chat: "ready", browser: "unavailable", computerUse: "unavailable" },
   message: null,
   fullAccess: true,
-  providers: [{ id: "codex", state: "available", version: "1.0.0", message: null }],
+  providers: [
+    { id: "codex", state: "available", version: "1.0.0", message: null },
+    { id: "claude", state: "available", version: "1.0.0", message: null },
+  ],
 };
 
 const channelImages = new ChannelImages(join(userData, "channel-images"));
@@ -394,10 +442,14 @@ const instrumentedAgents: TeamApiAgents = {
         }),
       );
     }
+    const nextProvider = input.provider === "claude" || input.provider === "codex" ? input.provider : existing.provider;
     const updated: AgentSummary = {
       ...existing,
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.description !== undefined ? { description: input.description } : {}),
+      provider: nextProvider,
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
     };
     agentsById.set(updated.id, updated);
     emitAgentEvent({ type: "agents-changed", agents: [...agentsById.values()] });
@@ -408,18 +460,65 @@ const instrumentedAgents: TeamApiAgents = {
     emitAgentEvent({ type: "agents-changed", agents: [...agentsById.values()] });
     return Effect.void;
   },
-  getMemorySelection: unusedSync("getMemorySelection"),
-  setMemoryInclusion: unusedSync("setMemoryInclusion"),
-  listMemories: () => [],
-  createMemory: unusedSync("createMemory"),
+  getMemorySelection: () => ({ selections: [], usedBytes: 0, budgetBytes: 8192 }),
+  setMemoryInclusion: () => ({ selections: [], usedBytes: 0, budgetBytes: 8192 }),
+  listMemories: (agentId) =>
+    [...(memoriesByAgent.get(agentId) ?? [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+  createMemory(input) {
+    const list = memoriesByAgent.get(input.agentId) ?? [];
+    const now = new Date().toISOString();
+    const entry: AgentMemory = {
+      id: `mem-${String(list.length + 1).padStart(4, "0")}`,
+      agentId: input.agentId,
+      text: input.text,
+      origin: "manual",
+      sourceTurnId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    memoriesByAgent.set(input.agentId, [...list, entry]);
+    return entry;
+  },
   updateMemory: unusedSync("updateMemory"),
-  deleteMemory: unusedSync("deleteMemory"),
-  clearMemories: () => {},
-  listRoutines: () => [],
+  deleteMemory(input) {
+    memoriesByAgent.set(
+      input.agentId,
+      (memoriesByAgent.get(input.agentId) ?? []).filter((m) => m.id !== input.memoryId),
+    );
+  },
+  clearMemories: (agentId) => {
+    memoriesByAgent.set(agentId, []);
+  },
+  listRoutines: (agentId) => routinesByAgent.get(agentId) ?? [],
   createRoutine: unusedSync("createRoutine"),
   updateRoutine: unusedSync("updateRoutine"),
-  deleteRoutine: () => Effect.void,
-  testRoutine: unusedSync("testRoutine"),
+  deleteRoutine: (input) => {
+    routinesByAgent.set(
+      input.agentId,
+      (routinesByAgent.get(input.agentId) ?? []).filter((r) => r.id !== input.routineId),
+    );
+    return Effect.void;
+  },
+  testRoutine: (input) => {
+    testedRoutines.push(input.routineId);
+    const now = new Date().toISOString();
+    return Effect.succeed({
+      id: `run-${testedRoutines.length}`,
+      agentId: input.agentId,
+      routineId: input.routineId,
+      triggerId: null,
+      kind: "manual" as const,
+      source: "test" as const,
+      scheduledFor: now,
+      routineName: "Daily Canary Audit",
+      instruction: "Check canary metrics.",
+      status: "queued" as const,
+      error: null,
+      deliveryId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  },
   listRoutineRuns: () => [],
   listChannelMemories: () => [],
   createChannelMemory: unusedSync("createChannelMemory"),
@@ -459,14 +558,58 @@ const instrumentedAgents: TeamApiAgents = {
       },
     });
   },
-  searchConversationMessages: () => ({ results: [], total: 0, nextCursor: null }),
+  searchConversationMessages(query, filterAgentId, _cursor, _limit, includeSideThreads = false) {
+    const lower = query.toLowerCase();
+    const results: Array<{ agentId: string; message: ConversationMessage; taskId?: string }> = [];
+    for (const [agentId, messages] of conversationsByAgent.entries()) {
+      if (filterAgentId && filterAgentId !== agentId) continue;
+      for (const message of messages) {
+        if (message.text.toLowerCase().includes(lower)) {
+          results.push({ agentId, message });
+        }
+      }
+    }
+    if (includeSideThreads) {
+      for (const [agentId, tasks] of threadsByAgent.entries()) {
+        if (filterAgentId && filterAgentId !== agentId) continue;
+        for (const task of tasks) {
+          for (const message of threadMessages.get(task.id) ?? []) {
+            if (message.text.toLowerCase().includes(lower)) {
+              results.push({ agentId, message, taskId: task.id });
+            }
+          }
+        }
+      }
+    }
+    return { results, total: results.length, nextCursor: null };
+  },
   searchConversationFiles: () => ({ results: [], total: 0, nextCursor: null }),
   markConversationRead: (_agentId, _memberId, throughMessageId) =>
     Effect.succeed({ unreadCount: 0, firstUnreadMessageId: null, throughMessageId }),
   markConversationUnread: (_agentId, _memberId, fromMessageId) =>
     Effect.succeed({ unreadCount: 1, firstUnreadMessageId: fromMessageId ?? null, throughMessageId: null }),
-  prepareImportedAttachments: () => Effect.succeed([]),
-  discardDraftAttachment: () => Effect.void,
+  prepareImportedAttachments: (paths, data) =>
+    Effect.tap(
+      mailbox
+        .prepareImportedAttachments(paths, data)
+        .pipe(
+          Effect.mapError(
+            (failure) => new AgentLifecycleFailed({ operation: "prepareImportedAttachments", cause: failure.cause }),
+          ),
+        ),
+      () =>
+        Effect.sync(() => {
+          uploadedAttachments.push(...data);
+        }),
+    ),
+  discardDraftAttachment: (id) =>
+    mailbox
+      .discardDraft(id)
+      .pipe(
+        Effect.mapError(
+          (failure) => new AgentLifecycleFailed({ operation: "discardDraftAttachment", cause: failure.cause }),
+        ),
+      ),
   resolveSharedFile: unusedSync("resolveSharedFile"),
   resolveWorkspaceFile: unusedSync("resolveWorkspaceFile"),
   resolveLocalWorkspaceFile: unusedSync("resolveLocalWorkspaceFile"),
@@ -490,9 +633,12 @@ const instrumentedAgents: TeamApiAgents = {
     const replyId = `msg-assistant-${rev1}`;
     const threadId = `thread-${input.agentId}`;
     const includesEscapeAttack = input.text.includes("inject-escape");
+    const includesMarkdownDemo = input.text.includes("markdown-demo");
     const chunks = includesEscapeAttack
       ? [`Safe prefix ${ESC}]52;c;ZXZpbA==${BEL}`, ` and ${ESC}[2Jcleaned suffix.`]
-      : [`Ack: ${input.text.slice(0, 40)}`, " — completed."];
+      : includesMarkdownDemo
+        ? ["# Release Report\n\n```ts\nconst ok = true;\n```\n", "\n- [x] Verified"]
+        : [`Ack: ${input.text.replaceAll("\n", " | ").slice(0, 60)}`, " — completed."];
 
     setTimeout(() => {
       emitAgentEvent({ type: "turn-started", agentId: input.agentId, threadId, turnId, origin: "user" });
@@ -574,9 +720,16 @@ const instrumentedAgents: TeamApiAgents = {
   compactChannelContext: () => Effect.void,
   channelCompactAvailable: () => false,
   deleteChannelHistory: () => Effect.void,
-  compactAgentContext: () => Effect.void,
-  compactTaskContext: () => Effect.void,
-  agentIdForRequest: (requestId) => pendingApprovals.get(String(requestId))?.agentId,
+  compactAgentContext: (agentId) =>
+    Effect.sync(() => {
+      compactedAgents.push(agentId);
+    }),
+  compactTaskContext: (input) =>
+    Effect.sync(() => {
+      compactedAgents.push(`${input.agentId}:${input.taskId}`);
+    }),
+  agentIdForRequest: (requestId) =>
+    pendingApprovals.get(String(requestId))?.agentId ?? pendingQuestions.get(String(requestId))?.agentId,
   pendingApproval: (requestId) => pendingApprovals.get(String(requestId)),
   pendingMediaApproval: () => undefined,
   pendingCreditsHold: () => undefined,
@@ -816,15 +969,34 @@ const joinJsonSchema = z.object({
 const agentListSchema = z.array(z.object({ id: z.string(), name: z.string() }));
 const createdAgentSchema = z.object({ id: z.string(), name: z.string() });
 const agentInfoSchema = z.object({ agent: z.object({ id: z.string(), name: z.string() }) });
+const modelCatalogSchema = z.object({
+  models: z.array(z.object({ provider: z.string(), id: z.string() })),
+});
+const updatedModelSchema = z.object({
+  provider: z.string(),
+  model: z.string(),
+  reasoningEffort: z.string(),
+});
+const chatWithFilesSchema = z.object({
+  reply: z.string(),
+  attachments: z.array(z.object({ id: z.string(), name: z.string() })),
+});
 const historySchema = z.object({ messages: z.array(z.object({ author: z.string(), text: z.string() })) });
+const searchResponseSchema = z.object({
+  total: z.number(),
+  results: z.array(z.object({ agentId: z.string(), text: z.string(), taskId: z.string().nullable() })),
+});
 const threadStartedSchema = z.object({ taskId: z.string() });
 const threadListSchema = z.array(z.object({ id: z.string(), title: z.string(), state: z.string() }));
+const routineListSchema = z.array(z.object({ id: z.string(), name: z.string() }));
+const memoryListSchema = z.array(z.object({ id: z.string(), text: z.string() }));
+const memoryCreatedSchema = z.object({ id: z.string(), text: z.string() });
 const channelCreatedSchema = z.object({ channelId: z.string() });
 const channelListSchema = z.array(z.object({ id: z.string(), name: z.string() }));
 const requestListSchema = z.array(z.object({ requestId: z.union([z.string(), z.number()]) }));
 
 try {
-  await runStep("CLI --version and --help", async () => {
+  await runStep("CLI --version, --help, and terminal Markdown formatter", async () => {
     const ver = await execCli(["--version"], ownerCliHome);
     assert.equal(ver.exitCode, 0);
     assert.match(ver.stdout, /openbot-cli 0\.80\.0/u);
@@ -832,7 +1004,19 @@ try {
     const help = await execCli(["--help"], ownerCliHome);
     assert.equal(help.exitCode, 0);
     assert.match(help.stdout, /OpenBot CLI & TUI Client/u);
-    return { version: ver.stdout.trim() };
+    assert.match(help.stdout, /routines list/u);
+    assert.match(help.stdout, /memories list/u);
+
+    const mdLines = renderMarkdownLines(
+      "# Title\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```diff\n+added\n```",
+      60,
+      true,
+    );
+    const plainMd = stripAnsi(mdLines.join("\n"));
+    assert.match(plainMd, /▍ Title/u);
+    assert.match(plainMd, /╭─ diff/u);
+    assert.match(plainMd, /┌─────┬─────┐/u);
+    return { version: ver.stdout.trim(), markdownLines: mdLines.length };
   });
 
   await runStep("server login verifies Ed25519 identity proof and redacts credentials", async () => {
@@ -890,11 +1074,30 @@ try {
     return parsed;
   });
 
-  await runStep("agents list, create, and info", async () => {
+  await runStep("agents list, create, info, models, model switch, and context compaction", async () => {
     const listBefore = await execCli(["agents", "list", "--json"], ownerCliHome);
     assert.equal(listBefore.exitCode, 0, listBefore.stderr);
     const beforeArr = agentListSchema.parse(JSON.parse(listBefore.stdout));
     assert.ok(beforeArr.some((a) => a.name === "Atlas"));
+
+    const catalogRes = await execCli(["agents", "models", "--json"], ownerCliHome);
+    assert.equal(catalogRes.exitCode, 0, catalogRes.stderr);
+    const catalog = modelCatalogSchema.parse(JSON.parse(catalogRes.stdout));
+    assert.equal(catalog.models.length, 2);
+
+    const modelRes = await execCli(
+      ["agents", "model", "Atlas", "claude/claude-sonnet-4-5", "--effort", "high", "--json"],
+      ownerCliHome,
+    );
+    assert.equal(modelRes.exitCode, 0, modelRes.stderr);
+    const updatedModel = updatedModelSchema.parse(JSON.parse(modelRes.stdout));
+    assert.equal(updatedModel.provider, "claude");
+    assert.equal(updatedModel.model, "claude-sonnet-4-5");
+    assert.equal(updatedModel.reasoningEffort, "high");
+
+    const compactRes = await execCli(["agents", "compact", "Atlas", "--json"], ownerCliHome);
+    assert.equal(compactRes.exitCode, 0, compactRes.stderr);
+    assert.ok(compactedAgents.includes(seededAgent.id));
 
     const created = await execCli(
       ["agents", "create", "--name", "Nova", "--purpose", "Release coordinator", "--json"],
@@ -908,19 +1111,25 @@ try {
     assert.equal(info.exitCode, 0, info.stderr);
     const infoJson = agentInfoSchema.parse(JSON.parse(info.stdout));
     assert.equal(infoJson.agent.id, seededAgent.id);
-    return { createdAgentId: nova.id };
+    return { createdAgentId: nova.id, updatedProvider: updatedModel.provider };
   });
 
-  await runStep("chat streams live conversation-delta events and history reads messages", async () => {
-    const chatRes = await execCli(["chat", "Atlas", "Verify deployment pipeline"], ownerCliHome);
+  await runStep("chat streams live deltas, uploads --file attachments, and history reads messages", async () => {
+    const chatRes = await execCli(
+      ["chat", "Atlas", "Verify deployment pipeline", "--file", sampleUploadFile, "--json"],
+      ownerCliHome,
+    );
     assert.equal(chatRes.exitCode, 0, chatRes.stderr);
-    assert.match(chatRes.stdout, /Ack: Verify deployment pipeline — completed\./u);
+    const chatJson = chatWithFilesSchema.parse(JSON.parse(chatRes.stdout));
+    assert.match(chatJson.reply, /Ack: Verify deployment pipeline — completed\./u);
+    assert.equal(chatJson.attachments[0]?.name, "deployment-notes.md");
+    assert.equal(uploadedAttachments[0]?.name, "deployment-notes.md");
 
     const historyRes = await execCli(["history", "Atlas", "--json"], ownerCliHome);
     assert.equal(historyRes.exitCode, 0, historyRes.stderr);
     const historyJson = historySchema.parse(JSON.parse(historyRes.stdout));
     assert.equal(historyJson.messages.length, 2);
-    return { reply: chatRes.stdout.trim() };
+    return { reply: chatJson.reply, attachmentName: chatJson.attachments[0]?.name };
   });
 
   await runStep("terminal control sequence injection is sanitized in streamed chat output", async () => {
@@ -932,11 +1141,21 @@ try {
     return { sanitizedOutput: res.stdout.trim() };
   });
 
-  await runStep("side threads lifecycle: start, list, rename, close, reopen, delete", async () => {
+  await runStep("side threads and cross-thread message search", async () => {
     const started = await execCli(["threads", "start", "Atlas", "Investigate latency spike", "--json"], ownerCliHome);
     assert.equal(started.exitCode, 0, started.stderr);
     const { taskId } = threadStartedSchema.parse(JSON.parse(started.stdout));
     assert.ok(taskId);
+
+    const searchMain = await execCli(["search", "deployment", "--json"], ownerCliHome);
+    assert.equal(searchMain.exitCode, 0, searchMain.stderr);
+    const mainHits = searchResponseSchema.parse(JSON.parse(searchMain.stdout));
+    assert.ok(mainHits.total >= 1);
+
+    const searchThreads = await execCli(["search", "latency", "--threads", "--json"], ownerCliHome);
+    assert.equal(searchThreads.exitCode, 0, searchThreads.stderr);
+    const threadHits = searchResponseSchema.parse(JSON.parse(searchThreads.stdout));
+    assert.ok(threadHits.results.some((r) => r.taskId === taskId));
 
     const renamed = await execCli(["threads", "rename", "Atlas", taskId, "Latency Audit"], ownerCliHome);
     assert.equal(renamed.exitCode, 0, renamed.stderr);
@@ -954,10 +1173,41 @@ try {
 
     const deleted = await execCli(["threads", "delete", "Atlas", taskId], ownerCliHome);
     assert.equal(deleted.exitCode, 0, deleted.stderr);
-    return { taskId };
+    return { taskId, threadHits: threadHits.total };
   });
 
-  await runStep("channels lifecycle: create, list, read, send", async () => {
+  await runStep("routines and memories lifecycle via CLI", async () => {
+    const rList = await execCli(["routines", "list", "Atlas", "--json"], ownerCliHome);
+    assert.equal(rList.exitCode, 0, rList.stderr);
+    const routines = routineListSchema.parse(JSON.parse(rList.stdout));
+    assert.equal(routines[0]?.id, "routine-daily-1");
+
+    const rTest = await execCli(["routines", "test", "Atlas", "routine-daily-1", "--json"], ownerCliHome);
+    assert.equal(rTest.exitCode, 0, rTest.stderr);
+    assert.ok(testedRoutines.includes("routine-daily-1"));
+
+    const rDel = await execCli(["routines", "delete", "Atlas", "routine-daily-1", "--json"], ownerCliHome);
+    assert.equal(rDel.exitCode, 0, rDel.stderr);
+
+    const mAdd = await execCli(["memories", "add", "Atlas", "Always use Bun 1.4.2", "--json"], ownerCliHome);
+    assert.equal(mAdd.exitCode, 0, mAdd.stderr);
+    const createdMem = memoryCreatedSchema.parse(JSON.parse(mAdd.stdout));
+
+    const mList = await execCli(["memories", "list", "Atlas", "--json"], ownerCliHome);
+    assert.equal(mList.exitCode, 0, mList.stderr);
+    const mems = memoryListSchema.parse(JSON.parse(mList.stdout));
+    assert.equal(mems.length, 1);
+    assert.equal(mems[0]?.id, createdMem.id);
+
+    const mDel = await execCli(["memories", "delete", "Atlas", createdMem.id, "--json"], ownerCliHome);
+    assert.equal(mDel.exitCode, 0, mDel.stderr);
+
+    const mClear = await execCli(["memories", "clear", "Atlas", "--json"], ownerCliHome);
+    assert.equal(mClear.exitCode, 0, mClear.stderr);
+    return { memoryId: createdMem.id };
+  });
+
+  await runStep("channels lifecycle: create, list, send with attachment, read", async () => {
     const created = await execCli(
       ["channels", "create", "--name", "engineering", "--members", "Atlas,Nova", "--json"],
       ownerCliHome,
@@ -971,7 +1221,7 @@ try {
     assert.equal(channels[0]?.name, "engineering");
 
     const sent = await execCli(
-      ["channels", "send", "engineering", "@Atlas check release status", "--json"],
+      ["channels", "send", "engineering", "@Atlas check release status", "--file", sampleUploadFile, "--json"],
       ownerCliHome,
     );
     assert.equal(sent.exitCode, 0, sent.stderr);
@@ -1037,16 +1287,29 @@ try {
   });
 
   await runStep(
-    "interactive TUI renders split panes, handles slash commands and messages, and exits cleanly",
+    "interactive TUI: Markdown blocks, bracketed paste, Ctrl+K palette, Ctrl+A interactive attention, and mouse scroll",
     async () => {
+      pendingApprovals.set("req-tui-app", {
+        requestId: "req-tui-app",
+        agentId: seededAgent.id,
+        threadId: `thread-${seededAgent.id}`,
+        turnId: "turn-101",
+        kind: "command",
+        command: "bun run test:cli",
+        cwd: "/workspace",
+        reason: "Verify CLI suite",
+        grantRoot: null,
+        permissions: null,
+      });
+
       const tuiIn = new TestInputStream();
       tuiIn.isTTY = true;
 
       let renderedBuffer = "";
       const tuiOut = new TestOutputStream();
       tuiOut.isTTY = true;
-      tuiOut.columns = 110;
-      tuiOut.rows = 32;
+      tuiOut.columns = 115;
+      tuiOut.rows = 34;
       tuiOut.on("data", (chunk: Buffer) => {
         renderedBuffer += chunk.toString("utf8");
       });
@@ -1074,23 +1337,92 @@ try {
 
       await waitForRender(/OpenBot E2E Host/u);
       await waitForRender(/Atlas/u);
+      await waitForRender(/! Approval \(req-tui-app\)/u);
 
-      tuiIn.write("/help\r");
-      await waitForRender(/OpenBot TUI Keyboard & Slash Commands/u);
-
+      tuiIn.write("\u000b");
+      await waitForRender(/Command Palette/u);
       tuiIn.write(ESC);
-      tuiIn.write("Hello from interactive TUI\r");
-      await waitForRender(/Ack: Hello from interactive TUI/u);
+
+      tuiIn.write("\u0001");
+      await waitForRender(/Approval Request #req-tui-app/u);
+      tuiIn.write("y");
+      await waitForRender(/Approved request req-tui-app/u);
+      assert.equal(acceptedApprovals.at(-1)?.requestId, "req-tui-app");
+
+      tuiIn.write(`${ESC}[200~Line one\nLine two${ESC}[201~`);
+      await new Promise((r) => setTimeout(r, 60));
+      assert.ok(
+        !stripAnsi(renderedBuffer).includes("Ack: Line one — completed."),
+        "Bracketed paste must not submit prematurely on embedded newline.",
+      );
+      tuiIn.write("\r");
+      await waitForRender(/Ack: Line one \| Line two/u);
+
+      tuiIn.write("markdown-demo\r");
+      await waitForRender(/╭─ ts/u);
+      await waitForRender(/✓ Verified/u);
+
+      tuiIn.write(`${ESC}[<64;60;15M`);
+      await new Promise((r) => setTimeout(r, 30));
 
       tuiIn.write("/quit\r");
       const exitCode = await tuiPromise;
       assert.equal(exitCode, 0);
       assert.ok(tuiIn.rawModeCalls >= 2, "Expected raw mode to be enabled on enter and restored on exit.");
-      assert.ok(renderedBuffer.includes(`${ESC}[?1049h`), "Expected alternate screen enter sequence.");
-      assert.ok(renderedBuffer.includes(`${ESC}[?1049l`), "Expected alternate screen exit sequence.");
+      assert.ok(renderedBuffer.includes(`${ESC}[?2004h`), "Expected bracketed paste enable sequence.");
+      assert.ok(renderedBuffer.includes(`${ESC}[?2004l`), "Expected bracketed paste disable sequence.");
+      assert.ok(renderedBuffer.includes(`${ESC}[?1006h`), "Expected SGR mouse enable sequence.");
+      assert.ok(renderedBuffer.includes(`${ESC}[?1006l`), "Expected SGR mouse disable sequence.");
       return { rawModeCalls: tuiIn.rawModeCalls, bytesRendered: Buffer.byteLength(renderedBuffer, "utf8") };
     },
   );
+
+  await runStep("workspace session reconnects automatically with exponential backoff after stream drop", async () => {
+    const storeLayer = CliConfigStore.layer(ownerCliHome);
+    const target = await Effect.runPromise(
+      CliConfigStore.use((s) => s.resolveTarget({})).pipe(Effect.provide(storeLayer)),
+    );
+    const baseSession = await Effect.runPromise(connectToTeamServer(target));
+
+    let openCount = 0;
+    const handles: Array<ReturnType<typeof baseSession.openEventStream>> = [];
+    const wrappedSession: typeof baseSession = {
+      ...baseSession,
+      openEventStream(handlers) {
+        const handle = baseSession.openEventStream({
+          ...handlers,
+          onOpen: () => {
+            openCount += 1;
+            handlers.onOpen?.();
+          },
+        });
+        handles.push(handle);
+        return handle;
+      },
+    };
+
+    const ws = new CliWorkspaceSession(wrappedSession, { reconnectBaseMs: 80 });
+    try {
+      ws.startLiveEvents();
+      const waitOnline = async (minOpens: number) => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          if (ws.state.connectionState === "online" && openCount >= minOpens) return;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        throw new Error(`Workspace did not reach online state (openCount=${openCount}).`);
+      };
+
+      await waitOnline(1);
+      handles[0]?.close();
+      await waitOnline(2);
+      assert.equal(ws.state.connectionState, "online");
+      assert.equal(ws.state.reconnectAttempt, 0);
+      return { openCount };
+    } finally {
+      ws.dispose();
+    }
+  });
 
   report.passed = true;
 } finally {

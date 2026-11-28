@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import type { AgentReasoningEffort, AttachmentSummary } from "@openbot/contracts/ipc";
 import { Effect, Result } from "effect";
 import {
   createCloudInvite,
@@ -32,6 +33,7 @@ import {
 } from "./team-http-client";
 import { colorsEnabled, padPlainEnd, sanitizeTerminalText, style, truncatePlain } from "./terminal-safety";
 import { type CliReadableStream, type CliWritableStream, runInteractiveTui } from "./tui/controller";
+import { renderMarkdownLines } from "./tui/markdown";
 import {
   CliWorkspaceSession,
   isVisibleConversationMessage,
@@ -51,6 +53,10 @@ function writeLine(stream: CliWritableStream, text = ""): void {
 
 function writeJson(stream: CliWritableStream, value: unknown): void {
   stream.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function isReasoningEffort(value: string): value is AgentReasoningEffort {
+  return value === "low" || value === "medium" || value === "high" || value === "xhigh";
 }
 
 async function runEffectBoundary<A, E>(operation: Effect.Effect<A, E>): Promise<A> {
@@ -606,6 +612,101 @@ async function handleAgentsCommand(
         );
         return;
       }
+      case "models": {
+        const { models, status } = await ws.listModelCatalog();
+        const availableSet: ReadonlySet<string> = new Set(
+          (status?.providers ?? []).filter((p) => p.state === "available").map((p) => p.id),
+        );
+        if (asJson) {
+          writeJson(io.stdout, {
+            models,
+            providers: status?.providers ?? [],
+          });
+          return;
+        }
+        if (models.length === 0) {
+          writeLine(io.stdout, "No models advertised by this server.");
+          return;
+        }
+        renderTable(
+          io.stdout,
+          ["READY", "PROVIDER", "MODEL ID", "NAME", "EFFORT"],
+          models.map((m) => [
+            availableSet.has(m.provider) ? "yes" : "no",
+            sanitizeTerminalText(m.provider),
+            sanitizeTerminalText(m.id),
+            truncatePlain(m.name || m.id, 30),
+            m.defaultReasoningEffort,
+          ]),
+          color,
+        );
+        return;
+      }
+      case "model": {
+        const query = rest[0];
+        const modelSpec = rest[1];
+        if (!query) {
+          throw new CliUsageError({
+            message: "Usage: openbot agents model <agent> <provider/model> [--effort low|medium|high|xhigh] [--fast]",
+          });
+        }
+        const agent = matchAgentByQuery(ws.state.agents, query);
+        if (!agent) throw new CliUsageError({ message: `Agent "${query}" was not found.` });
+
+        let provider = stringFlag(args, "provider");
+        let model = stringFlag(args, "model");
+        if (modelSpec) {
+          const slash = modelSpec.indexOf("/");
+          if (slash <= 0) {
+            throw new CliUsageError({ message: `Expected <provider/model>, got "${modelSpec}".` });
+          }
+          provider = modelSpec.slice(0, slash);
+          model = modelSpec.slice(slash + 1);
+        }
+        const effortRaw = stringFlag(args, "effort");
+        if (effortRaw !== undefined && !isReasoningEffort(effortRaw)) {
+          throw new CliUsageError({ message: "--effort must be low, medium, high, or xhigh." });
+        }
+        const fastFlag = args.flags.has("fast") ? booleanFlag(args, "fast") : undefined;
+
+        await ws.updateAgentModel({
+          agentId: agent.id,
+          provider,
+          model,
+          reasoningEffort: effortRaw,
+          fastMode: fastFlag,
+        });
+        const updated = ws.state.agents.find((a) => a.id === agent.id) ?? agent;
+        if (asJson) {
+          writeJson(io.stdout, {
+            agentId: updated.id,
+            provider: updated.provider,
+            model: updated.model,
+            reasoningEffort: updated.reasoningEffort,
+            fastMode: fastFlag ?? null,
+          });
+        } else {
+          writeLine(
+            io.stdout,
+            `${style.green("✓", color)} Updated ${sanitizeTerminalText(updated.name)} -> ${sanitizeTerminalText(`${updated.provider}/${updated.model}`)} (${updated.reasoningEffort}).`,
+          );
+        }
+        return;
+      }
+      case "compact": {
+        const query = rest[0];
+        if (!query) throw new CliUsageError({ message: "Usage: openbot agents compact <agent> [--thread <taskId>]" });
+        const agent = matchAgentByQuery(ws.state.agents, query);
+        if (!agent) throw new CliUsageError({ message: `Agent "${query}" was not found.` });
+        const taskId = stringFlag(args, "thread") ?? null;
+        await ws.compactContext(agent.id, taskId);
+        if (asJson) {
+          writeJson(io.stdout, { compacted: true, agentId: agent.id, taskId });
+        } else {
+          writeLine(io.stdout, `${style.green("✓", color)} Compacted context for ${sanitizeTerminalText(agent.name)}.`);
+        }
+        return;
+      }
       case "info": {
         const query = rest[0];
         if (!query) throw new CliUsageError({ message: "Usage: openbot agents info <agent>" });
@@ -685,11 +786,12 @@ async function handleChatCommand(
 ): Promise<void> {
   const agentQuery = rest[0] ?? stringFlag(args, "agent");
   if (!agentQuery) {
-    throw new CliUsageError({ message: "Usage: openbot chat <agent> [message]" });
+    throw new CliUsageError({ message: "Usage: openbot chat <agent> [message] [--file <path>]" });
   }
   const messageArg = rest.slice(1).join(" ").trim();
   const piped = messageArg.length === 0 ? await readPipedStdin(io.stdin) : "";
   const fullText = messageArg || piped;
+  const filePaths = args.multiFlags.get("file") ?? [];
 
   const session = await resolveAndConnect(store, args);
   const ws = new CliWorkspaceSession(session);
@@ -698,12 +800,12 @@ async function handleChatCommand(
     const agent = matchAgentByQuery(ws.state.agents, agentQuery);
     if (!agent) throw new CliUsageError({ message: `Agent "${agentQuery}" was not found.` });
 
-    if (!fullText) {
+    if (!fullText && filePaths.length === 0) {
       if (io.stdin.isTTY && io.stdout.isTTY) {
         await runInteractiveTui(ws, { initialAgentQuery: agent.id, stdin: io.stdin, stdout: io.stdout });
         return;
       }
-      throw new CliUsageError({ message: "Provide a message argument or pipe text via stdin." });
+      throw new CliUsageError({ message: "Provide a message argument, --file <path>, or pipe text via stdin." });
     }
 
     const asJson = booleanFlag(args, "json");
@@ -715,9 +817,15 @@ async function handleChatCommand(
       const sent = await ws.sendAgentMessage(agent.id, fullText, {
         taskId: explicitTaskId,
         startNewThread,
+        filePaths,
       });
       if (asJson) {
-        writeJson(io.stdout, { queued: true, agentId: agent.id, taskId: sent.taskId });
+        writeJson(io.stdout, {
+          queued: true,
+          agentId: agent.id,
+          taskId: sent.taskId,
+          attachments: sent.attachments,
+        });
       } else {
         writeLine(io.stdout, `Sent message to ${sanitizeTerminalText(agent.name)}.`);
       }
@@ -734,6 +842,7 @@ async function handleChatCommand(
     let activeTaskId: string | null = explicitTaskId;
     let streamedAnyDelta = false;
     let finishedReplyText = "";
+    let uploadedSummaries: AttachmentSummary[] = [];
 
     const replyPromise = new Promise<{ taskId: string | null; reply: string }>((resolve, reject) => {
       let streamHandle: ReturnType<ConnectedTeamSession["openEventStream"]> | null = null;
@@ -771,8 +880,10 @@ async function handleChatCommand(
             .sendAgentMessage(agent.id, fullText, {
               taskId: explicitTaskId,
               startNewThread,
+              filePaths,
             })
             .then((sent) => {
+              uploadedSummaries = sent.attachments;
               if (sent.taskId) activeTaskId = sent.taskId;
             })
             .catch((sendErr: unknown) => {
@@ -847,12 +958,16 @@ async function handleChatCommand(
         agentId: agent.id,
         agentName: sanitizeTerminalText(agent.name),
         taskId: outcome.taskId,
+        attachments: uploadedSummaries,
         reply: sanitizeTerminalText(outcome.reply, true),
       });
     } else if (streamedAnyDelta) {
       if (!outcome.reply.endsWith("\n")) writeLine(io.stdout, "");
     } else if (outcome.reply) {
-      writeLine(io.stdout, sanitizeTerminalText(outcome.reply, true));
+      const cols = io.stdout.columns && io.stdout.columns > 20 ? io.stdout.columns - 2 : 90;
+      for (const line of renderMarkdownLines(outcome.reply, cols, color)) {
+        writeLine(io.stdout, line);
+      }
     }
   } finally {
     ws.dispose();
@@ -888,15 +1003,82 @@ async function handleHistoryCommand(
       writeLine(io.stdout, "No messages in this conversation.");
       return;
     }
+    const cols = io.stdout.columns && io.stdout.columns > 20 ? io.stdout.columns - 2 : 90;
     for (const msg of messages) {
       const label =
         msg.author === "user"
           ? style.bold(style.green("You", color), color)
           : style.bold(style.cyan(sanitizeTerminalText(agent.name), color), color);
       writeLine(io.stdout, `${label} ${style.dim(msg.createdAt, color)}`);
-      writeLine(io.stdout, sanitizeTerminalText(msg.text, true));
+      if (msg.author === "user") {
+        writeLine(io.stdout, sanitizeTerminalText(msg.text, true));
+      } else {
+        for (const line of renderMarkdownLines(msg.text, cols, color)) {
+          writeLine(io.stdout, line);
+        }
+      }
       writeLine(io.stdout, "");
     }
+  } finally {
+    ws.dispose();
+  }
+}
+
+async function handleSearchCommand(
+  store: CliConfigStoreApi,
+  rest: readonly string[],
+  args: ParsedCliArgs,
+  io: CliIoStreams,
+  color: boolean,
+): Promise<void> {
+  const query = rest.join(" ").trim();
+  if (!query) {
+    throw new CliUsageError({ message: "Usage: openbot search <query> [--agent <agent>] [--threads] [--limit <n>]" });
+  }
+  const asJson = booleanFlag(args, "json");
+  const includeSideThreads = booleanFlag(args, "threads");
+  const limit = numberFlag(args, "limit", 20);
+  const agentQuery = stringFlag(args, "agent");
+
+  const session = await resolveAndConnect(store, args);
+  const ws = new CliWorkspaceSession(session);
+  try {
+    await ws.refreshWorkspace();
+    let targetAgentId: string | null = null;
+    if (agentQuery) {
+      const matched = matchAgentByQuery(ws.state.agents, agentQuery);
+      if (!matched) throw new CliUsageError({ message: `Agent "${agentQuery}" was not found.` });
+      targetAgentId = matched.id;
+    }
+
+    const page = await ws.searchMessages(query, {
+      agentId: targetAgentId,
+      includeSideThreads,
+      limit,
+    });
+
+    if (asJson) {
+      writeJson(io.stdout, page);
+      return;
+    }
+    if (page.results.length === 0) {
+      writeLine(io.stdout, `No messages matched "${sanitizeTerminalText(query)}".`);
+      return;
+    }
+    renderTable(
+      io.stdout,
+      ["AGENT", "SCOPE", "AUTHOR", "SNIPPET"],
+      page.results.map((hit) => {
+        const agentName = ws.state.agents.find((a) => a.id === hit.agentId)?.name ?? hit.agentId;
+        return [
+          sanitizeTerminalText(agentName),
+          hit.taskId ? `thread:${hit.taskId.slice(0, 10)}` : "main",
+          sanitizeTerminalText(hit.author),
+          truncatePlain(hit.text.replaceAll("\n", " "), 44),
+        ];
+      }),
+      color,
+    );
   } finally {
     ws.dispose();
   }
@@ -951,14 +1133,19 @@ async function handleThreadsCommand(
       case "start": {
         const agent = resolveAgent(rest[0]);
         const text = rest.slice(1).join(" ").trim();
-        if (!text) throw new CliUsageError({ message: "Usage: openbot threads start <agent> <text>" });
-        const started = await ws.sendAgentMessage(agent.id, text, { startNewThread: true });
-        if (asJson) writeJson(io.stdout, { agentId: agent.id, taskId: started.taskId });
-        else
+        const filePaths = args.multiFlags.get("file") ?? [];
+        if (!text && filePaths.length === 0) {
+          throw new CliUsageError({ message: "Usage: openbot threads start <agent> <text> [--file <path>]" });
+        }
+        const started = await ws.sendAgentMessage(agent.id, text, { startNewThread: true, filePaths });
+        if (asJson) {
+          writeJson(io.stdout, { agentId: agent.id, taskId: started.taskId, attachments: started.attachments });
+        } else {
           writeLine(
             io.stdout,
             `${style.green("✓", color)} Started thread ${started.taskId ?? ""} on ${sanitizeTerminalText(agent.name)}.`,
           );
+        }
         return;
       }
       case "stop":
@@ -1143,10 +1330,13 @@ async function handleChannelsCommand(
       case "send": {
         const query = rest[0];
         const text = rest.slice(1).join(" ").trim();
-        if (!query || !text) throw new CliUsageError({ message: "Usage: openbot channels send <channel> <text>" });
+        const filePaths = args.multiFlags.get("file") ?? [];
+        if (!query || (!text && filePaths.length === 0)) {
+          throw new CliUsageError({ message: "Usage: openbot channels send <channel> <text> [--file <path>]" });
+        }
         const channel = matchChannelByQuery(ws.state.channels, query);
         if (!channel) throw new CliUsageError({ message: `Channel "${query}" was not found.` });
-        await ws.sendChannelMessage(channel.id, text);
+        await ws.sendChannelMessage(channel.id, text, filePaths);
         if (asJson) writeJson(io.stdout, { sent: true, channelId: channel.id });
         else writeLine(io.stdout, `${style.green("✓", color)} Sent message to #${sanitizeTerminalText(channel.name)}.`);
         return;
@@ -1184,6 +1374,153 @@ async function handleChannelsCommand(
       }
       default:
         throw new CliUsageError({ message: `Unknown channels subcommand "${sub}".` });
+    }
+  } finally {
+    ws.dispose();
+  }
+}
+
+async function handleRoutinesCommand(
+  store: CliConfigStoreApi,
+  sub: string,
+  rest: readonly string[],
+  args: ParsedCliArgs,
+  io: CliIoStreams,
+  color: boolean,
+): Promise<void> {
+  const asJson = booleanFlag(args, "json");
+  const agentQuery = rest[0];
+  if (!agentQuery) {
+    throw new CliUsageError({ message: "Usage: openbot routines <list|test|delete> <agent> [routineId]" });
+  }
+  const session = await resolveAndConnect(store, args);
+  const ws = new CliWorkspaceSession(session);
+  try {
+    await ws.refreshWorkspace();
+    const agent = matchAgentByQuery(ws.state.agents, agentQuery);
+    if (!agent) throw new CliUsageError({ message: `Agent "${agentQuery}" was not found.` });
+
+    switch (sub) {
+      case "list":
+      case "ls": {
+        const routines = await ws.listRoutines(agent.id);
+        if (asJson) {
+          writeJson(io.stdout, routines);
+          return;
+        }
+        if (routines.length === 0) {
+          writeLine(io.stdout, `No routines scheduled for ${sanitizeTerminalText(agent.name)}.`);
+          return;
+        }
+        renderTable(
+          io.stdout,
+          ["ROUTINE ID", "ACTIVE", "NAME", "NEXT RUN"],
+          routines.map((r) => [
+            r.id,
+            r.active ? "yes" : "no",
+            truncatePlain(r.name, 30),
+            sanitizeTerminalText(r.trigger.nextRunAt ?? "-"),
+          ]),
+          color,
+        );
+        return;
+      }
+      case "test":
+      case "run": {
+        const routineId = rest[1];
+        if (!routineId) throw new CliUsageError({ message: "Usage: openbot routines test <agent> <routineId>" });
+        const run = await ws.testRoutine(agent.id, routineId);
+        if (asJson) writeJson(io.stdout, run);
+        else writeLine(io.stdout, `${style.green("✓", color)} Triggered routine test run (${run.id}).`);
+        return;
+      }
+      case "delete":
+      case "rm": {
+        const routineId = rest[1];
+        if (!routineId) throw new CliUsageError({ message: "Usage: openbot routines delete <agent> <routineId>" });
+        await ws.deleteRoutine(agent.id, routineId);
+        if (asJson) writeJson(io.stdout, { deleted: true, routineId });
+        else writeLine(io.stdout, `Deleted routine ${sanitizeTerminalText(routineId)}.`);
+        return;
+      }
+      default:
+        throw new CliUsageError({ message: `Unknown routines subcommand "${sub}".` });
+    }
+  } finally {
+    ws.dispose();
+  }
+}
+
+async function handleMemoriesCommand(
+  store: CliConfigStoreApi,
+  sub: string,
+  rest: readonly string[],
+  args: ParsedCliArgs,
+  io: CliIoStreams,
+  color: boolean,
+): Promise<void> {
+  const asJson = booleanFlag(args, "json");
+  const agentQuery = rest[0];
+  if (!agentQuery) {
+    throw new CliUsageError({ message: "Usage: openbot memories <list|add|delete|clear> <agent> ..." });
+  }
+  const session = await resolveAndConnect(store, args);
+  const ws = new CliWorkspaceSession(session);
+  try {
+    await ws.refreshWorkspace();
+    const agent = matchAgentByQuery(ws.state.agents, agentQuery);
+    if (!agent) throw new CliUsageError({ message: `Agent "${agentQuery}" was not found.` });
+
+    switch (sub) {
+      case "list":
+      case "ls": {
+        const memories = await ws.listMemories(agent.id);
+        if (asJson) {
+          writeJson(io.stdout, memories);
+          return;
+        }
+        if (memories.length === 0) {
+          writeLine(io.stdout, `No memories stored for ${sanitizeTerminalText(agent.name)}.`);
+          return;
+        }
+        renderTable(
+          io.stdout,
+          ["MEMORY ID", "UPDATED", "TEXT"],
+          memories.map((m) => [
+            m.id,
+            sanitizeTerminalText(m.updatedAt),
+            truncatePlain(m.text.replaceAll("\n", " "), 44),
+          ]),
+          color,
+        );
+        return;
+      }
+      case "add":
+      case "create": {
+        const text = rest.slice(1).join(" ").trim();
+        if (!text) throw new CliUsageError({ message: "Usage: openbot memories add <agent> <text>" });
+        const created = await ws.createMemory(agent.id, text);
+        if (asJson) writeJson(io.stdout, created);
+        else writeLine(io.stdout, `${style.green("✓", color)} Added memory ${created.id}.`);
+        return;
+      }
+      case "delete":
+      case "rm": {
+        const memoryId = rest[1];
+        if (!memoryId) throw new CliUsageError({ message: "Usage: openbot memories delete <agent> <memoryId>" });
+        await ws.deleteMemory(agent.id, memoryId);
+        if (asJson) writeJson(io.stdout, { deleted: true, memoryId });
+        else writeLine(io.stdout, `Deleted memory ${sanitizeTerminalText(memoryId)}.`);
+        return;
+      }
+      case "clear": {
+        await ws.clearMemories(agent.id);
+        if (asJson) writeJson(io.stdout, { cleared: true, agentId: agent.id });
+        else writeLine(io.stdout, `Cleared all memories for ${sanitizeTerminalText(agent.name)}.`);
+        return;
+      }
+      default:
+        throw new CliUsageError({ message: `Unknown memories subcommand "${sub}".` });
     }
   } finally {
     ws.dispose();
@@ -1457,6 +1794,9 @@ export async function runCli(
       case "messages":
         await handleHistoryCommand(store, parsed.positionals.slice(1), parsed, io, color);
         break;
+      case "search":
+        await handleSearchCommand(store, parsed.positionals.slice(1), parsed, io, color);
+        break;
       case "threads":
       case "thread":
       case "tasks":
@@ -1468,6 +1808,14 @@ export async function runCli(
       case "channels":
       case "channel":
         await handleChannelsCommand(store, sub, rest, parsed, io, color);
+        break;
+      case "routines":
+      case "routine":
+        await handleRoutinesCommand(store, sub, rest, parsed, io, color);
+        break;
+      case "memories":
+      case "memory":
+        await handleMemoriesCommand(store, sub, rest, parsed, io, color);
         break;
       case "approvals":
       case "approval":
